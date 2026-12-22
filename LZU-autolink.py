@@ -8,22 +8,24 @@
    2. 后台持续监听网络连接状态，断线重连/需要认证时自动静默登录，0 窗口弹窗
    3. 全功能交互式 CLI 控制面板 (账号配置、网络探测、一键测试、服务启停、自启管理)
    4. Windows DPAPI (CryptProtectData) 本地高强度密码加密保存
-   5. Windows 开机自启动全自动管理 (写入 Startup 文件夹及注册表 Run 项)
+   5. Windows 开机自启动全自动管理 (任务计划登录触发 + 编译型 GUI 静默启动器)
    6. 后台守护进程无窗口静默常驻与管控 (启动 / 停止 / 重启 / 运行状态监控)
    7. 自动日志滚动与实时日志查看
 ================================================================================
 """
 
-VERSION = "V0.1.2"
+VERSION = "V0.1.4"
 import os
 import sys
 import time
 import json
 import base64
+import struct
 import ctypes
 from ctypes import wintypes
 import hmac
 import hashlib
+import html
 import math
 import re
 import unicodedata
@@ -85,6 +87,7 @@ if sys.platform == "win32":
     K32.CreateMutexW.restype = wintypes.HANDLE
     K32.CreateEventW.restype = wintypes.HANDLE
     K32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    K32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     K32.CloseHandle.argtypes = [wintypes.HANDLE]
     K32.CloseHandle.restype = wintypes.BOOL
 
@@ -228,7 +231,7 @@ def get_password_security_desc(cipher_text: str) -> tuple[str, str]:
     return "已保存 (明文存储)", "red"
 
 def decrypt_password(cipher_text: str) -> str:
-    """使用 Windows DPAPI 解密密码"""
+    """使用 Windows DPAPI 解密密码；解密失败返回空串 (绝不把 dpapi: 密文当密码提交)"""
     if not cipher_text:
         return ""
     if cipher_text.startswith("dpapi:"):
@@ -240,7 +243,14 @@ def decrypt_password(cipher_text: str) -> str:
             if crypt32.CryptUnprotectData(ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out)):
                 res = ctypes.string_at(blob_out.pbData, blob_out.cbData)
                 ctypes.windll.kernel32.LocalFree(blob_out.pbData)
-                return res.decode("utf-8")
+                try:
+                    return res.decode("utf-8")
+                except UnicodeDecodeError:
+                    return ""
+            # CryptUnprotectData 返回 FALSE (例如配置来自别的 Windows 用户/机器或密文损坏)：
+            # 旧实现会落到函数末尾的 return cipher_text，把 "dpapi:..." 整串当成密码提交给网关
+            logger.warning("Windows DPAPI 解密失败 (密文无效或不属于当前用户)，密码视为未配置")
+            return ""
         except Exception:
             return ""
     elif cipher_text.startswith("b64:"):
@@ -251,6 +261,21 @@ def decrypt_password(cipher_text: str) -> str:
     return cipher_text
 
 # ==================== 配置管理 ====================
+def _replace_with_retry(src: str, dst: str, attempts: int = 6, delay: float = 0.05) -> None:
+    """os.replace 的短重试封装: 守护进程每 10 秒读取 config.json，
+    在 Windows 上偶发的共享冲突 (PermissionError) 不应直接让用户看到“保存失败”"""
+    last_exc = None
+    for idx in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as e:
+            last_exc = e
+            if idx + 1 < attempts:
+                time.sleep(delay)
+    raise last_exc
+
+
 class ConfigManager:
     @staticmethod
     def load():
@@ -262,23 +287,63 @@ class ConfigManager:
             "acid": "2",
             "check_interval": 10
         }
-        if os.path.exists(CONFIG_FILE):
+        # 主文件损坏时尝试读取最近一次成功保存的备份 (.bak)
+        for path in (CONFIG_FILE, CONFIG_FILE + ".bak"):
+            if not os.path.exists(path):
+                continue
             try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                if isinstance(data, dict):
                     default_config.update(data)
+                    break
             except Exception as e:
-                logger.error(f"读取配置文件失败: {e}")
+                logger.error(f"读取配置文件失败 ({os.path.basename(path)}): {e}")
         return default_config
 
     @staticmethod
     def save(config):
+        """原子写入配置: 先写同目录临时文件再 os.replace，避免写入中途断电/被杀导致配置丢失
+        (此前曾发生 config.json 在切换域名保存期间消失、工作区守护变成"未配置"的事故)"""
+        tmp_path = CONFIG_FILE + ".tmp"
+        bak_tmp = CONFIG_FILE + ".bak.tmp"
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(config, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                # 只有当前主配置本身是有效 JSON 对象时才轮换备份：主文件已损坏时保留上一份好 .bak；
+                # .bak 也经临时文件 + os.replace 更新，避免复制中途失败把唯一的好备份截断
+                main_ok = False
+                if os.path.exists(CONFIG_FILE):
+                    try:
+                        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                            main_ok = isinstance(json.load(f), dict)
+                    except Exception:
+                        main_ok = False
+                if main_ok:
+                    shutil.copy2(CONFIG_FILE, bak_tmp)
+                    _replace_with_retry(bak_tmp, CONFIG_FILE + ".bak")
+                elif os.path.exists(CONFIG_FILE):
+                    logger.warning("当前 config.json 不是有效配置，保留上一份 .bak 不轮换")
+            except Exception as e:
+                logger.warning(f"更新配置备份 .bak 失败 (不影响主配置保存): {e}")
+                try:
+                    if os.path.exists(bak_tmp):
+                        os.remove(bak_tmp)
+                except Exception:
+                    pass
+            _replace_with_retry(tmp_path, CONFIG_FILE)
             return True
         except Exception as e:
             logger.error(f"保存配置文件失败: {e}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
             return False
 
 # ==================== 开机自启动全内置管理 ====================
@@ -588,20 +653,83 @@ internal static class Launcher
             os.makedirs(DATA_DIR, exist_ok=True)
         except Exception:
             pass
-        src_path = os.path.join(DATA_DIR, "launcher.cs")
+        src_path = os.path.join(DATA_DIR, "launcher_build_tmp.cs")
+        out_tmp = cls.LAUNCHER_EXE + ".build.exe"
         try:
             with open(src_path, "w", encoding="utf-8") as f:
                 f.write(cls.LAUNCHER_CS_SOURCE)
             r = subprocess.run(
                 [csc, "/nologo", "/target:winexe", "/optimize+", "/platform:anycpu",
-                 "/out:" + cls.LAUNCHER_EXE, src_path],
+                 "/out:" + out_tmp, src_path],
                 capture_output=True, creationflags=0x08000000, timeout=60)
-            if r.returncode == 0 and os.path.exists(cls.LAUNCHER_EXE):
+            if r.returncode == 0 and os.path.exists(out_tmp):
+                # 编译产物就绪后再原子替换，避免半写文件出现在正式启动器路径上
+                os.replace(out_tmp, cls.LAUNCHER_EXE)
                 logger.info("已通过本机 csc 现场编译静默启动器 (内嵌源码)")
                 return True
         except Exception as e:
             logger.warning(f"现场编译启动器失败: {e}")
+        finally:
+            # 编译用的临时源码不得残留在数据目录
+            try:
+                if os.path.exists(src_path):
+                    os.remove(src_path)
+            except Exception:
+                pass
+            try:
+                if os.path.exists(out_tmp):
+                    os.remove(out_tmp)
+            except Exception:
+                pass
         return False
+
+    @classmethod
+    def _launcher_ok(cls) -> bool:
+        """静默启动器是否是一个结构完整、未被截断的 PE 文件
+
+        仅检查 "MZ" + 最小体积会把半写/半删的文件误判为健康；这里进一步解析 DOS 头、
+        PE 签名、可选头 magic 与节表，要求所有节的原始数据都完整落在文件内。
+        """
+        try:
+            path = cls.LAUNCHER_EXE
+            if not os.path.exists(path):
+                return False
+            size = os.path.getsize(path)
+            if size < 2048:
+                return False
+            with open(path, "rb") as f:
+                dos = f.read(64)
+                if len(dos) < 64 or dos[:2] != b"MZ":
+                    return False
+                pe_off = struct.unpack_from("<I", dos, 0x3C)[0]
+                if pe_off < 64 or pe_off + 24 > size:
+                    return False
+                f.seek(pe_off)
+                pe = f.read(24)
+                if len(pe) < 24 or pe[:4] != b"PE\x00\x00":
+                    return False
+                _machine, nsections, _ts, _sym, _nsym, opt_size, _chars = struct.unpack_from("<HHIIIHH", pe, 4)
+                if nsections == 0 or opt_size < 2:
+                    return False
+                opt_off = pe_off + 24
+                if opt_off + opt_size > size:
+                    return False
+                f.seek(opt_off)
+                opt_magic = struct.unpack("<H", f.read(2))[0]
+                if opt_magic not in (0x10B, 0x20B):
+                    return False
+                sec_off = opt_off + opt_size
+                if sec_off + nsections * 40 > size:
+                    return False
+                f.seek(sec_off)
+                table = f.read(nsections * 40)
+                for i in range(nsections):
+                    raw_size, raw_ptr = struct.unpack_from("<II", table, i * 40 + 16)
+                    if raw_size and raw_ptr + raw_size > size:
+                        return False
+            return True
+        except Exception:
+            return False
 
     @classmethod
     def _ensure_launcher_file(cls) -> bool:
@@ -611,36 +739,128 @@ internal static class Launcher
         单独复制到任意目录后仍能自动补齐启动器；极端情况下 (杀毒软件删掉了释放出的二进制)
         还会尝试用本机 .NET csc 现场重新编译。
         """
-        if os.path.exists(cls.LAUNCHER_EXE) and os.path.getsize(cls.LAUNCHER_EXE) > 0:
+        if cls._launcher_ok():
             return True
+        # 已存在但为空/损坏 (如杀软只删了一半): 清掉后重新释放，否则 copy2 无法修复
+        if os.path.exists(cls.LAUNCHER_EXE):
+            try:
+                os.remove(cls.LAUNCHER_EXE)
+            except Exception:
+                pass
         try:
             mei = getattr(sys, "_MEIPASS", "")
             if mei:
                 src = os.path.join(mei, "LZU-autolink-launcher.exe")
                 if os.path.exists(src):
                     os.makedirs(DATA_DIR, exist_ok=True)
-                    shutil.copy2(src, cls.LAUNCHER_EXE)
-                    logger.info(f"已从内嵌资源释放静默启动器: {cls.LAUNCHER_EXE}")
-                    return True
+                    # 先复制到同目录临时文件再 os.replace：中途被杀也不会把正式启动器留成半截 PE
+                    tmp_launcher = cls.LAUNCHER_EXE + ".tmp"
+                    try:
+                        shutil.copy2(src, tmp_launcher)
+                        os.replace(tmp_launcher, cls.LAUNCHER_EXE)
+                    except Exception:
+                        try:
+                            if os.path.exists(tmp_launcher):
+                                os.remove(tmp_launcher)
+                        except Exception:
+                            pass
+                        raise
+                    if cls._launcher_ok():
+                        logger.info(f"已从内嵌资源释放静默启动器: {cls.LAUNCHER_EXE}")
+                        return True
         except Exception as e:
             logger.warning(f"释放内嵌静默启动器失败: {e}")
         # 兜底: 用内嵌源码现场编译
         return cls._compile_launcher_from_source()
 
     @classmethod
-    def _task_targets_script_dir(cls) -> bool:
-        """判断当前自启任务是否指向本程序所在目录 (用于防止其他目录的副本被误改)"""
+    def _task_file_path(cls) -> str:
+        return os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Tasks", cls.TASK_NAME
+        )
+
+    @classmethod
+    def _read_task_file(cls) -> str:
+        """读取任务计划磁盘定义 XML (UTF-16)，失败返回空串"""
         try:
-            task_file = os.path.join(
-                os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Tasks", cls.TASK_NAME
-            )
-            if not os.path.exists(task_file):
-                return False
-            with open(task_file, "r", encoding="utf-16", errors="ignore") as f:
-                content = f.read()
-            return os.path.abspath(SCRIPT_DIR).lower() in content.lower()
+            p = cls._task_file_path()
+            if os.path.exists(p):
+                with open(p, "r", encoding="utf-16", errors="ignore") as f:
+                    return f.read()
+        except Exception:
+            pass
+        return ""
+
+    @classmethod
+    def _task_exec_commands(cls) -> list[str]:
+        """从任务定义 XML 中取出所有 <Exec> 的 Command 文本 (已反转义)"""
+        xml = cls._read_task_file()
+        if not xml:
+            return []
+        out = []
+        for raw in re.findall(r"<Command>(.*?)</Command>", xml, re.IGNORECASE | re.DOTALL):
+            cmd = html.unescape(raw).strip()
+            if cmd:
+                out.append(cmd)
+        return out
+
+    @classmethod
+    def _task_uses_own_launcher(cls) -> bool:
+        """任务是否恰好以本副本的静默启动器作为 Command (精确整路径比较，非子串)"""
+        own = os.path.abspath(cls.LAUNCHER_EXE).lower()
+        for cmd in cls._task_exec_commands():
+            try:
+                if os.path.abspath(cmd).lower() == own:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    @classmethod
+    def _task_targets_script_dir(cls) -> bool:
+        """判断当前自启任务是否指向本程序所在目录 (用于防止其他目录的副本被误改)
+
+        归属只认 <Command> 指向本副本的 LZU-autolink.exe 或静默启动器：
+        精确比较绝对路径，不做子串匹配 (避免把 "default-workspace-old" 误判为同一目录)。
+        <WorkingDirectory> 不参与归属判断 —— 工作目录碰巧是本目录并不代表任务执行的是本副本；
+        旧实现把 WorkingDirectory 也算命中，可能把其他副本的任务误判成本副本并被自愈改写。
+        """
+        try:
+            own_targets = {
+                os.path.abspath(os.path.join(SCRIPT_DIR, "LZU-autolink.exe")).lower(),
+                os.path.abspath(cls.LAUNCHER_EXE).lower(),
+            }
+            for cmd in cls._task_exec_commands():
+                try:
+                    if os.path.abspath(cmd.strip().strip('"')).lower() in own_targets:
+                        return True
+                except Exception:
+                    pass
+            return False
         except Exception:
             return False
+
+    @classmethod
+    def _register_task_via_com(cls, xml: str) -> bool:
+        """通过 Task Scheduler COM 注册/替换任务定义
+
+        必须先把 XML 赋给 ITaskDefinition.XmlText，再传 ITaskDefinition 对象给
+        RegisterTaskDefinition。直接把 XML 字符串当第二个参数传入时，pywin32 动态派发会抛
+        TypeError("The Python instance can not be converted to a COM object")，
+        V0.1.3 及更早版本的 COM 路径因此从未可用，只能靠 schtasks 兜底。
+        """
+        TASK_CREATE_OR_UPDATE = 6
+        TASK_LOGON_INTERACTIVE_TOKEN = 3
+        import win32com.client
+        svc = win32com.client.Dispatch("Schedule.Service")
+        svc.Connect()
+        folder = svc.GetFolder("\\")
+        task_def = svc.NewTask(0)
+        task_def.XmlText = xml
+        folder.RegisterTaskDefinition(
+            cls.TASK_NAME, task_def, TASK_CREATE_OR_UPDATE, None, None, TASK_LOGON_INTERACTIVE_TOKEN
+        )
+        return True
 
     @classmethod
     def _create_task(cls, target_path: str, args: str, work_dir: str) -> bool:
@@ -656,7 +876,7 @@ internal static class Launcher
 
         # 优先使用编译型静默启动器 (缺失时自动释放内嵌副本)；极端情况下回退为直接启动
         cls._ensure_launcher_file()
-        if os.path.exists(cls.LAUNCHER_EXE):
+        if cls._launcher_ok():
             task_cmd = cls.LAUNCHER_EXE
             task_args = ""
         else:
@@ -686,11 +906,7 @@ internal static class Launcher
             '</Exec></Actions></Task>'
         )
         try:
-            TASK_CREATE_OR_UPDATE = 6
-            TASK_LOGON_INTERACTIVE_TOKEN = 3
-            cls._get_task_folder().RegisterTaskDefinition(
-                cls.TASK_NAME, xml, TASK_CREATE_OR_UPDATE, None, None, TASK_LOGON_INTERACTIVE_TOKEN
-            )
+            cls._register_task_via_com(xml)
             if cls._task_exists():
                 return True
         except Exception as e:
@@ -717,12 +933,26 @@ internal static class Launcher
                 pass
 
     @classmethod
-    def is_enabled(cls) -> bool:
+    def get_autostart_status(cls) -> str:
+        """返回开机自启状态:
+
+        own     - 任务计划指向本副本的启动器/主程序
+        foreign - 任务计划存在，但指向其他目录副本
+        legacy  - 无任务计划，仅残留旧式启动文件夹快捷方式/VBS
+        off     - 未开启
+        """
         if cls._task_exists():
-            return True
+            return "own" if cls._task_targets_script_dir() else "foreign"
         if os.path.exists(cls.STARTUP_LNK) or os.path.exists(cls.LEGACY_VBS_1) or os.path.exists(cls.LEGACY_VBS_2):
-            return True
-        return False
+            return "legacy"
+        return "off"
+
+    @classmethod
+    def is_enabled(cls) -> bool:
+        return cls.get_autostart_status() != "off"
+
+    # 自愈状态记忆: 同一副本进程内只记录一次"跳过自愈"，避免每次启动刷重复日志
+    _skip_heal_logged = False
 
     @classmethod
     def ensure_autostart_healthy(cls):
@@ -742,29 +972,24 @@ internal static class Launcher
 
             if not cls._task_exists():
                 return
-            # 任务指向别的目录副本时不做任何改写，避免跨目录劫持
+            # 任务指向别的目录副本时不做任何改写，避免跨目录劫持 (日志只记一次，防刷)
             if not cls._task_targets_script_dir():
-                logger.info("检测到自启任务指向其他目录的副本，跳过自愈以免覆盖该配置")
+                if not cls._skip_heal_logged:
+                    logger.info("检测到自启任务指向其他目录的副本，跳过自愈以免覆盖该配置")
+                    cls._skip_heal_logged = True
                 return
+            cls._skip_heal_logged = False
             target, args, work_dir = cls.get_target_and_args()
             cls._ensure_launcher_file()
-            if not os.path.exists(cls.LAUNCHER_EXE):
+            if not cls._launcher_ok():
                 # 启动器无法就绪: 重建任务兜底 (直接启动模式)，保证开机至少能拉起
                 logger.warning("静默启动器不可用，重建自启任务为直接启动模式...")
                 cls._create_task(target, args, work_dir)
             else:
                 # 启动器已就绪: 确认任务确实指向启动器 (旧任务可能指向已废弃的根目录位置)
-                try:
-                    task_file = os.path.join(
-                        os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Tasks", cls.TASK_NAME
-                    )
-                    with open(task_file, "r", encoding="utf-16", errors="ignore") as f:
-                        task_xml = f.read()
-                    if os.path.abspath(cls.LAUNCHER_EXE).lower() not in task_xml.lower():
-                        logger.warning("检测到自启任务未指向静默启动器，正在重建任务...")
-                        cls._create_task(target, args, work_dir)
-                except Exception:
-                    pass
+                if not cls._task_uses_own_launcher():
+                    logger.warning("检测到自启任务未指向静默启动器，正在重建任务...")
+                    cls._create_task(target, args, work_dir)
         except Exception:
             pass
 
@@ -786,24 +1011,31 @@ internal static class Launcher
             # 严格校验: 必须确认任务确实已指向"本目录"，避免任务指向其他副本时误报成功
             return task_ok and cls._task_targets_script_dir()
         else:
-            cleaned = cls._delete_task()
+            cls._delete_task()
             for path in [cls.STARTUP_LNK, cls.LEGACY_VBS_1, cls.LEGACY_VBS_2, cls.HIDDEN_VBS]:
                 if os.path.exists(path):
                     try:
                         os.remove(path)
-                        cleaned = True
                     except Exception:
                         pass
-            if cls._cleanup_legacy_registry():
-                cleaned = True
-            return cleaned or not cls.is_enabled()
+            cls._cleanup_legacy_registry()
+            # 严格校验最终状态: 只有任务计划与旧式启动项都已消失才算关闭成功。
+            # 旧实现用 "cleaned or not is_enabled()"：即使任务删除失败，只要清掉了一个历史注册表值
+            # 也会返回 True 并跳过 UAC 提权，导致自启实际未关却报告成功。
+            return not cls.is_enabled()
 
     @classmethod
     def set_autostart(cls, enable: bool) -> tuple[bool, str]:
+        prev_state = cls.get_autostart_status()
         # 1. 尝试当前权限直接写入或清理
         ok = cls._set_autostart_direct(enable)
         if ok:
-            msg = "已成功开启开机自启动！(电脑开机将自动在后台静默运行守护)" if enable else "已成功关闭开机自启动！"
+            if enable and prev_state == "foreign":
+                msg = "已将开机自启动切换到当前目录副本！(电脑开机将自动在后台静默运行守护)"
+            elif enable:
+                msg = "已成功开启开机自启动！(电脑开机将自动在后台静默运行守护)"
+            else:
+                msg = "已成功关闭开机自启动！"
             logger.info(msg)
             return True, msg
 
@@ -813,8 +1045,21 @@ internal static class Launcher
             logger.info("当前权限受限，正在请求 Windows 系统管理员 UAC 权限...")
             elev_ok, elev_msg = cls.elevate_and_wait(action_param)
             if elev_ok:
+                # 提权子进程退出码为 0 也不能直接采信：以实际落盘的任务定义再核验一次
+                if enable:
+                    effective = cls.get_autostart_status() == "own"
+                else:
+                    effective = not cls.is_enabled()
+                if not effective:
+                    return False, "管理员提权流程已结束，但开机自启状态未生效，请查看日志或重试。"
                 logger.info("管理员提权设置自启动成功")
-                return True, elev_msg
+                if enable and prev_state == "foreign":
+                    msg = "已将开机自启动切换到当前目录副本！(管理员授权完成)"
+                elif enable:
+                    msg = "已成功开启开机自启动！(管理员授权完成)"
+                else:
+                    msg = "已成功关闭开机自启动！(管理员授权完成)"
+                return True, msg
             else:
                 return False, elev_msg
 
@@ -926,7 +1171,7 @@ class LzuSrunClient:
         try:
             with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
                 text = resp.read().decode("utf-8", errors="ignore")
-                m = re.search(r"jQuery\d+\((.*)\)", text)
+                m = re.search(r"jQuery\d+\((.*)\)", text, re.DOTALL)
                 if m:
                     return json.loads(m.group(1))
         except Exception as e:
@@ -946,7 +1191,7 @@ class LzuSrunClient:
         req = urllib.request.Request(url, headers=self.headers)
         with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             text = resp.read().decode("utf-8", errors="ignore")
-            m = re.search(r"jQuery\d+\((.*)\)", text)
+            m = re.search(r"jQuery\d+\((.*)\)", text, re.DOTALL)
             if m:
                 return json.loads(m.group(1))
         raise RuntimeError("网关未返回有效的 challenge 令牌")
@@ -959,6 +1204,10 @@ class LzuSrunClient:
             @lzu.edu.cn -> ""        (空域名，用户名直接用学号，不拼任何后缀)
         历史版本误将 @lzu.edu.cn 拼成 "账号@lzu.edu.cn"，网关不认该 realm 故认证失败。
         """
+        username = (username or "").strip()
+        # 兼容用户把带 @lzu.edu.cn 后缀的完整登录名粘贴进来: 主域实际提交时不带后缀
+        if username.lower().endswith("@lzu.edu.cn"):
+            username = username[:-len("@lzu.edu.cn")]
         full_username = username
         if "@" in username:
             # 用户已自带后缀，按原样使用 (允许用户直接粘贴 "账号@study")
@@ -1035,7 +1284,7 @@ class LzuSrunClient:
         req = urllib.request.Request(login_url, headers=self.headers)
         with _DIRECT_OPENER.open(req, timeout=timeout) as resp:
             resp_text = resp.read().decode("utf-8", errors="ignore")
-            m = re.search(r"jQuery\d+\((.*)\)", resp_text)
+            m = re.search(r"jQuery\d+\((.*)\)", resp_text, re.DOTALL)
             if m:
                 res = json.loads(m.group(1))
                 res_code = res.get("res")
@@ -1045,10 +1294,25 @@ class LzuSrunClient:
 
                 if res_code == "ok" or error == "ok":
                     return {"success": True, "msg": f"登录成功！IP: {client_ip}", "data": res}
-                elif error == "ip_already_online_error" or suc_msg == "ip_already_online_error":
-                    return {"success": True, "msg": f"当前IP已在线 ({client_ip})", "already_online": True, "data": res}
-                else:
+                # 深澜网关在"已在线/重复登录"时并不总是返回 ok:
+                #   已知返回 login_error + error_msg="Authentication success,Welcome!" 或 '{"daa":10}'
+                # 直接当作失败会引发无谓退避/重复登录，因此做一次在线状态复核再判定
+                already_online = (error == "ip_already_online_error" or suc_msg == "ip_already_online_error")
+                ambiguous_success = (
+                    "authentication success" in str(error_msg).lower()
+                    or bool(re.search(r'"daa"\s*:\s*10', str(error_msg)))
+                )
+                if ambiguous_success:
+                    try:
+                        check = self.get_rad_user_info(timeout=timeout)
+                        if check.get("error") == "ok":
+                            return {"success": True, "msg": f"登录成功！IP: {client_ip}", "already_online": True, "data": res}
+                    except Exception:
+                        pass
                     return {"success": False, "msg": f"登录失败: {error_msg or error or res}", "data": res}
+                if already_online:
+                    return {"success": True, "msg": f"当前IP已在线 ({client_ip})", "already_online": True, "data": res}
+                return {"success": False, "msg": f"登录失败: {error_msg or error or res}", "data": res}
             else:
                 return {"success": False, "msg": f"网关返回异常内容: {resp_text[:100]}"}
 
@@ -1120,6 +1384,33 @@ DAEMON_PID_MUTEX_PREFIX = "Local\\LZU_Autolink_PID_"
 DAEMON_STOP_EVENT = "Local\\LZU_Autolink_Stop_Event"
 STOP_FLAG = os.path.join(DATA_DIR, "daemon.stop")
 ACTIVE_MEI_FILE = os.path.join(DATA_DIR, "daemon.mei")
+# 多进程解压目录登记目录: 每个存活的 frozen 进程写入 <pid>.mei，退出时删除；
+# 孤儿清理据此跳过所有存活进程 (面板/多个 CLI 并发时仅靠 daemon.mei 保护不全)
+MEI_REG_DIR = os.path.join(DATA_DIR, "mei.d")
+
+
+def _unregister_mei_reg(path: str):
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def register_current_mei_dir():
+    """当前进程启动时登记自己的 _MEI 解压目录 (atexit 自动注销)"""
+    mei = getattr(sys, "_MEIPASS", "")
+    if not mei:
+        return
+    try:
+        os.makedirs(MEI_REG_DIR, exist_ok=True)
+        reg = os.path.join(MEI_REG_DIR, f"{os.getpid()}.mei")
+        with open(reg, "w", encoding="utf-8") as f:
+            f.write(mei)
+        import atexit
+        atexit.register(_unregister_mei_reg, reg)
+    except Exception:
+        pass
 
 def cleanup_orphan_mei_dirs():
     """扫描并清理本程序数据目录/旧版残留目录中残留的孤儿 _MEI 临时解压目录
@@ -1133,18 +1424,52 @@ def cleanup_orphan_mei_dirs():
     ]
 
     protected = set()
+
+    def _norm(path: str) -> str:
+        # Windows 路径大小写不敏感，保护名单必须规范化后再比对
+        return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
     current_mei = getattr(sys, "_MEIPASS", "")
     if current_mei:
-        protected.add(os.path.abspath(current_mei))
+        protected.add(_norm(current_mei))
     # 跨进程保护: 若守护进程存活，跳过其登记的解压目录 (防止其他实例清理时误删运行中目录)
     try:
         if get_daemon_pid() and os.path.exists(ACTIVE_MEI_FILE):
             with open(ACTIVE_MEI_FILE, "r", encoding="utf-8", errors="ignore") as f:
                 active_mei = f.read().strip()
             if active_mei:
-                protected.add(os.path.abspath(active_mei))
+                protected.add(_norm(active_mei))
         elif os.path.exists(ACTIVE_MEI_FILE):
             os.remove(ACTIVE_MEI_FILE)  # 守护已死，sidecar 为脏数据，顺手清理
+    except Exception:
+        pass
+
+    # 同副本其他存活进程 (面板/CLI) 登记的解压目录同样保护；死进程的登记顺手清掉
+    try:
+        if os.path.isdir(MEI_REG_DIR):
+            for name in os.listdir(MEI_REG_DIR):
+                if not name.endswith(".mei"):
+                    continue
+                reg = os.path.join(MEI_REG_DIR, name)
+                try:
+                    reg_pid = int(name[:-4])
+                except ValueError:
+                    reg_pid = 0
+                # 本进程的登记必须保留 (否则长驻面板的登记一启动就被自己删掉，
+                # 超过 30 秒宽限后别的 LZU 进程清理孤儿目录时会把仍在使用的 _MEI 删残)
+                if reg_pid and (reg_pid == os.getpid() or is_pid_alive(reg_pid)):
+                    try:
+                        with open(reg, "r", encoding="utf-8", errors="ignore") as f:
+                            reg_mei = f.read().strip()
+                        if reg_mei:
+                            protected.add(_norm(reg_mei))
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        os.remove(reg)
+                    except Exception:
+                        pass
     except Exception:
         pass
 
@@ -1155,7 +1480,7 @@ def cleanup_orphan_mei_dirs():
                 if not (entry.startswith("_MEI") and os.path.isdir(os.path.join(base_dir, entry))):
                     continue
                 full_path = os.path.join(base_dir, entry)
-                if os.path.abspath(full_path) in protected:
+                if _norm(full_path) in protected:
                     continue
                 # 新建目录 30 秒宽限: 保护刚启动、尚未完成解压或登记的进程
                 try:
@@ -1259,6 +1584,47 @@ def find_running_daemon_pid() -> int | None:
             return p
     return None
 
+
+def get_process_exe_path(pid: int) -> str | None:
+    """获取进程的可执行文件完整路径 (用于跨副本归属校验)"""
+    if pid <= 0:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = K32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        size = wintypes.DWORD(512)
+        if K32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return buf.value
+    except Exception:
+        pass
+    finally:
+        K32.CloseHandle(h)
+    return None
+
+
+def daemon_belongs_to_this_copy(pid: int) -> bool:
+    """判断指定 PID 的守护进程是否属于本程序副本 (按可执行文件路径归属校验)
+
+    多副本并存场景 (如工作区 + 下载目录各有一份): 全局互斥锁是共享的，
+    不能把一个副本的守护进程 PID 写到另一个副本的 PID 文件里，
+    否则 --stop 会误杀别的副本的守护进程。
+    """
+    try:
+        exe_path = get_process_exe_path(pid)
+        if not exe_path:
+            return False
+        # 源码模式下守护进程的可执行文件是 pythonw.exe，此时用 SCRIPT_DIR 无法比对 exe 路径，
+        # 只能通过命令行包含本脚本路径来判断；冻结模式下直接比对 exe 路径即可
+        if getattr(sys, "frozen", False):
+            return os.path.abspath(exe_path).lower() == os.path.abspath(sys.executable).lower()
+        # 源码模式: pythonw.exe 路径无法区分副本，保守返回 True (开发场景通常只有一份)
+        return True
+    except Exception:
+        return False
+
 def get_daemon_pid() -> int | None:
     """获取后台守护进程 PID (具备专属互斥锁感知与自愈恢复能力)"""
     cached_pid = None
@@ -1270,21 +1636,28 @@ def get_daemon_pid() -> int | None:
             cached_pid = None
 
     # 1. 优先验证当前 PID 文件中的进程是否存活且真正持有专属守护锁 (严禁宽松放行，彻底杜绝 PID 复用误判)
-    if cached_pid and is_pid_alive(cached_pid):
-        if is_pid_mutex_held(cached_pid):
-            return cached_pid
+    #    归属校验同样适用于缓存 PID: 历史版本可能把别的副本的 PID 写进了本文件
+    if cached_pid and is_pid_alive(cached_pid) and is_pid_mutex_held(cached_pid) \
+            and daemon_belongs_to_this_copy(cached_pid):
+        return cached_pid
 
     # 2. 若 PID 文件缺失、失效或被清空，但系统主互斥锁被持有：通过互斥体反查自愈
     if is_daemon_mutex_held():
         real_pid = find_running_daemon_pid()
         if real_pid:
-            try:
-                with open(PID_FILE, "w", encoding="utf-8") as f:
-                    f.write(str(real_pid))
-                logger.info(f"检测到守护互斥锁有效但 PID 文件失步，已自愈写回真实 PID: {real_pid}")
-            except Exception:
-                pass
-            return real_pid
+            # 归属校验: 守护进程必须属于本副本 (按 exe 路径判断)，
+            # 否则这是另一个目录副本的守护 —— 只读不写，避免跨副本状态污染
+            if daemon_belongs_to_this_copy(real_pid):
+                try:
+                    with open(PID_FILE, "w", encoding="utf-8") as f:
+                        f.write(str(real_pid))
+                    logger.info(f"检测到守护互斥锁有效但 PID 文件失步，已自愈写回真实 PID: {real_pid}")
+                except Exception:
+                    pass
+                return real_pid
+            else:
+                # 别的副本的守护在运行: 本副本视为"守护未运行"，不污染自己的 PID 文件
+                return None
 
     # 3. 互斥体未被持有且 PID 已死亡 -> 清理无效文件
     if os.path.exists(PID_FILE):
@@ -1294,11 +1667,34 @@ def get_daemon_pid() -> int | None:
             pass
     return None
 
+
+def get_foreign_daemon_pid() -> int | None:
+    """其他目录副本的守护进程正在运行 (全局互斥锁被外部副本持有) 时返回其 PID，否则 None"""
+    try:
+        if not is_daemon_mutex_held():
+            return None
+        real_pid = find_running_daemon_pid()
+        if real_pid and not daemon_belongs_to_this_copy(real_pid):
+            return real_pid
+    except Exception:
+        pass
+    return None
+
+
 def start_daemon_process():
     """以静默无窗口模式启动后台守护进程 (防脱钩、防误报设计)"""
     pid = get_daemon_pid()
     if pid:
         return False, f"后台守护服务已在运行 (PID: {pid})"
+
+    # 全局互斥锁只允许一个守护实例; 若它属于别的目录副本，不重复孵化 (必然失败)，直接说明病因
+    foreign_pid = get_foreign_daemon_pid()
+    if foreign_pid:
+        foreign_exe = get_process_exe_path(foreign_pid) or "未知路径"
+        return False, (
+            f"另一目录副本的守护进程正在运行 (PID: {foreign_pid}, {foreign_exe})；"
+            "全局仅允许一个守护实例，请先从该副本停止它，或直接使用该副本。"
+        )
 
     # 启动前顺带清扫历史孤儿 _MEI 目录
     cleanup_orphan_mei_dirs()
@@ -1322,7 +1718,8 @@ def start_daemon_process():
         proc = subprocess.Popen(cmd, creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS, close_fds=True, cwd=SCRIPT_DIR)
 
         started = False
-        for _ in range(20):
+        # PyInstaller onefile 首次解压可能较慢 (杀软扫描时更甚)，给足 10 秒
+        for _ in range(100):
             time.sleep(0.1)
             if not is_pid_alive(proc.pid):
                 break
@@ -1351,6 +1748,11 @@ def stop_daemon_process():
     """优雅停止后台守护进程 (先发温和信号让 Bootloader 自动清理解压目录，超时再兜底 taskkill)"""
     pid = get_daemon_pid()
     if not pid:
+        foreign_pid = get_foreign_daemon_pid()
+        if foreign_pid:
+            return False, (
+                f"本副本守护未运行；其他目录副本的守护进程正在运行 (PID: {foreign_pid})，未触碰它。"
+            )
         if os.path.exists(PID_FILE):
             os.remove(PID_FILE)
         return False, "后台守护进程未在运行"
@@ -1377,10 +1779,28 @@ def stop_daemon_process():
             stopped_gracefully = True
             break
 
-    # 3. 若超时仍未退出，执行 taskkill /F 兜底
+    # 3. 若超时仍未退出，执行 taskkill /F 兜底；必须确认进程真的退出后才清理状态并报成功
     if not stopped_gracefully and is_pid_alive(pid):
         logger.warning(f"守护进程 (PID: {pid}) 优雅退出超时，执行强制终止兜底...")
-        subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=0x08000000)
+        try:
+            r = subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True,
+                               creationflags=0x08000000)
+            if r.returncode != 0:
+                logger.warning(f"taskkill /F 返回非零退出码 {r.returncode} (PID: {pid})")
+        except Exception as e:
+            logger.error(f"执行 taskkill /F 失败 (PID: {pid}): {e}")
+        # 给内核一点时间回收进程对象；旧实现不看返回码也不等退出，可能把仍在运行的守护报成已停止
+        for _ in range(20):
+            if not is_pid_alive(pid):
+                stopped_gracefully = True
+                break
+            time.sleep(0.1)
+        if is_pid_alive(pid):
+            logger.error(f"停止守护进程失败: PID {pid} 在强制终止后仍未退出")
+            return False, (
+                f"停止守护进程失败 (PID: {pid})：进程在强制终止后仍未退出，"
+                "请尝试以管理员身份运行或手动结束该进程。"
+            )
 
     # 4. 清理标志文件
     for fpath in [STOP_FLAG, PID_FILE, ACTIVE_MEI_FILE]:
@@ -1416,15 +1836,28 @@ def run_daemon_loop():
     ERROR_ALREADY_EXISTS = 183
     k32 = K32
     master_mutex = k32.CreateMutexW(None, False, DAEMON_MASTER_MUTEX)
-    if master_mutex and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
-        real_pid = find_running_daemon_pid()
-        if real_pid:
+    if not master_mutex:
+        logger.error("创建守护进程全局互斥锁失败，无法保证单实例，退出。")
+        sys.exit(1)
+    already_exists = (ctypes.get_last_error() == ERROR_ALREADY_EXISTS)
+    # 双重判重: 除 ERROR_ALREADY_EXISTS 外，若已存在持有 PID 专属互斥体的守护进程同样视为重复。
+    # 不依赖单一信号，避免个别环境下 last-error 判定失效时出现多个守护同时在线互相抢登录。
+    other_pid = None if already_exists else find_running_daemon_pid()
+    if already_exists or other_pid:
+        real_pid = other_pid or find_running_daemon_pid()
+        # 只有本副本自己的守护才允许写回 PID 文件；别的目录副本占着互斥锁时不污染本副本状态
+        if real_pid and daemon_belongs_to_this_copy(real_pid):
             try:
                 with open(PID_FILE, "w", encoding="utf-8") as f:
                     f.write(str(real_pid))
             except Exception:
                 pass
-        logger.warning(f"检测到系统已持有守护进程全局互斥锁，当前重复实例 (PID: {my_pid}) 自动退出，防止重复实例并发！")
+        if real_pid and not daemon_belongs_to_this_copy(real_pid):
+            logger.warning(
+                f"检测到其他目录副本的守护进程 (PID: {real_pid}) 持有全局互斥锁，当前实例 (PID: {my_pid}) 自动退出，不接管其运行状态。"
+            )
+        else:
+            logger.warning(f"检测到系统已持有守护进程全局互斥锁，当前重复实例 (PID: {my_pid}) 自动退出，防止重复实例并发！")
         if master_mutex:
             k32.CloseHandle(master_mutex)
         sys.exit(0)
@@ -1432,6 +1865,9 @@ def run_daemon_loop():
     # 2. 创建专属 PID 反查互斥体与停止事件句柄
     pid_mutex = k32.CreateMutexW(None, False, f"{DAEMON_PID_MUTEX_PREFIX}{my_pid}")
     stop_event = k32.CreateEventW(None, True, False, DAEMON_STOP_EVENT)
+    # 命名事件可能被上一次停止操作置位后复用：持主互斥锁后清除残留信号，防止新守护一启动就误判"收到停止请求"
+    if stop_event:
+        k32.ResetEvent(stop_event)
 
     # 3. 确认为唯一持锁主实例后，记录 PID 文件
     try:
@@ -1633,52 +2069,68 @@ def render_spinner(text: str, duration: float = 0.5):
     sys.stdout.write("\r" + " " * (len(text) + 10) + "\r")
     sys.stdout.flush()
 
-def prompt_claude_input(prompt_text: str, default_val: str = "") -> str:
-    """仿 Claude Code 命令行输入提示符"""
+def prompt_claude_input(prompt_text: str, default_val: str = "") -> str | None:
+    """仿 Claude Code 命令行输入提示符
+
+    返回值: 输入内容 (空输入回退 default_val)；None 表示用户取消 (Ctrl+C / EOF)
+    """
     T = ClaudeTheme
     def_str = f" {T.DIM}[当前: {default_val}]{T.RESET}" if default_val else ""
     try:
         val = input(f"  {T.ORANGE}{T.QUESTION}{T.RESET} {prompt_text}{def_str}: ").strip()
         return val if val else default_val
     except (KeyboardInterrupt, EOFError):
-        return default_val
+        print()
+        return None
 
-def prompt_claude_password(prompt_text: str, has_existing: bool = False) -> str:
-    """仿 Claude Code 密码输入 (支持密码掩码与保留已有密码)"""
+def prompt_claude_password(prompt_text: str, has_existing: bool = False) -> str | None:
+    """仿 Claude Code 密码输入 (支持密码掩码与保留已有密码)
+
+    返回值: str = 输入的密码 (空串表示直接回车保留原密码); None = 用户取消 (Ctrl+C / 异常)
+    """
     T = ClaudeTheme
     def_str = f" {T.DIM}[已有已保存密码，直接回车保留]{T.RESET}" if has_existing else ""
     print(f"  {T.ORANGE}{T.QUESTION}{T.RESET} {prompt_text}{def_str}: ", end="", flush=True)
     try:
         pwd = []
         while True:
-            ch = msvcrt.getch()
-            if ch in (b"\r", b"\n"):
+            # getwch 返回宽字符，中文等非 ASCII 密码可原样读取；
+            # 旧实现用 getch 逐字节 decode("utf-8")，多字节字符的首字节必然解码失败被丢弃
+            ch = msvcrt.getwch()
+            if ch in ("\r", "\n"):
                 print()
                 break
-            elif ch in (b"\x00", b"\xe0"):
+            elif ch in ("\x00", "\xe0"):
                 # Windows 扩展键前缀 (方向键、功能键、Insert/Delete等)，吞掉紧随其后的扫描码，杜绝垃圾字符污染密码
-                msvcrt.getch()
+                msvcrt.getwch()
                 continue
-            elif ch == b"\x08":  # Backspace
+            elif ch == "\x08":  # Backspace
                 if pwd:
                     pwd.pop()
                     sys.stdout.write("\b \b")
                     sys.stdout.flush()
-            elif ch == b"\x03":  # Ctrl+C
+            elif ch == "\x03":  # Ctrl+C (控制台已禁用 processed input 时的通路)
                 print()
-                return ""
-            else:
-                try:
-                    c = ch.decode("utf-8")
-                    if ord(c) >= 32:  # 仅接收标准可打印字符，过滤不可见控制符
-                        pwd.append(c)
-                        sys.stdout.write(f"{T.DIM}•{T.RESET}")
-                        sys.stdout.flush()
-                except Exception:
-                    pass
-        return "".join(pwd)
+                return None
+            elif ord(ch) >= 32:  # 仅接收标准可打印字符，过滤不可见控制符
+                pwd.append(ch)
+                sys.stdout.write(f"{T.DIM}•{T.RESET}")
+                sys.stdout.flush()
+        text = "".join(pwd)
+        # 非 BMP 字符 (如 emoji) 在 Windows 控制台以 UTF-16 代理对两个码元到达；
+        # 合并后再返回，避免后续 password.encode("utf-8") 因孤立代理项抛错
+        try:
+            text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        except UnicodeDecodeError:
+            text = text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "ignore")
+        return text
+    except KeyboardInterrupt:
+        # 默认控制台下 Ctrl+C 由系统转换成 KeyboardInterrupt (不是 Exception 子类)，
+        # 必须单独捕获并返回 None，才能真正做到“取消配置且不保存、不退出面板”
+        print()
+        return None
     except Exception:
-        return ""
+        return None
 
 def get_menu_key():
     """Windows 无延迟按键读取 (同时兼容经典扫描码与 VT 转义序列两种方向键通路，支持空格确认/Delete返回)"""
@@ -1734,7 +2186,6 @@ def print_claude_dashboard():
     domain = config.get("domain", "@study")
     encrypted_pwd = config.get("password_encrypted", "")
     has_pwd = bool(encrypted_pwd)
-    autostart = AutoStartManager.is_enabled()
     daemon_pid = get_daemon_pid()
     host = config.get("host", "10.10.0.166")
     acid = config.get("acid", "2")
@@ -1796,11 +2247,41 @@ def print_claude_dashboard():
         net_dot = f"{T.RED}{T.BULLET}{T.RESET}"
         net_str = f"{T.RED}网络检测异常{T.RESET}"
 
-    daemon_dot = f"{T.GREEN}{T.BULLET}{T.RESET}" if daemon_pid else f"{T.DIM}{T.BULLET}{T.RESET}"
-    daemon_str = f"{T.GREEN}运行中{T.RESET} {T.DIM}(PID: {daemon_pid} · 每{interval}s静默轮询){T.RESET}" if daemon_pid else f"{T.DIM}未运行{T.RESET}"
+    # 本副本守护未运行时，检查是否有其他目录副本的守护占着全局互斥锁 (否则用户只看到"未运行"不知所措)
+    foreign_daemon_pid = None
+    if not daemon_pid:
+        try:
+            foreign_daemon_pid = get_foreign_daemon_pid()
+        except Exception:
+            foreign_daemon_pid = None
+    if daemon_pid:
+        daemon_dot = f"{T.GREEN}{T.BULLET}{T.RESET}"
+        daemon_str = f"{T.GREEN}运行中{T.RESET} {T.DIM}(PID: {daemon_pid} · 每{interval}s静默轮询){T.RESET}"
+    elif foreign_daemon_pid:
+        daemon_dot = f"{T.YELLOW}{T.BULLET}{T.RESET}"
+        foreign_exe = get_process_exe_path(foreign_daemon_pid) or ""
+        foreign_dir = os.path.dirname(os.path.abspath(foreign_exe)) if foreign_exe else "未知目录"
+        daemon_str = (
+            f"{T.YELLOW}本副本未运行{T.RESET} "
+            f"{T.DIM}(其他副本的守护运行中: PID {foreign_daemon_pid} · {foreign_dir}){T.RESET}"
+        )
+    else:
+        daemon_dot = f"{T.DIM}{T.BULLET}{T.RESET}"
+        daemon_str = f"{T.DIM}未运行{T.RESET}"
 
-    auto_dot = f"{T.GREEN}{T.BULLET}{T.RESET}" if autostart else f"{T.DIM}{T.BULLET}{T.RESET}"
-    auto_str = f"{T.GREEN}已开启{T.RESET} {T.DIM}(任务计划·登录时启动){T.RESET}" if autostart else f"{T.DIM}已关闭{T.RESET}"
+    auto_state = AutoStartManager.get_autostart_status()
+    auto_dot = f"{T.GREEN}{T.BULLET}{T.RESET}" if auto_state == "own" else f"{T.DIM}{T.BULLET}{T.RESET}"
+    if auto_state == "own":
+        auto_str = f"{T.GREEN}已开启{T.RESET} {T.DIM}(任务计划·登录时启动){T.RESET}"
+    elif auto_state == "foreign":
+        # 任务存在但指向别的目录副本 (例如从下载目录开启过自启): 如实提示，避免误以为本副本开机自启
+        auto_dot = f"{T.YELLOW}{T.BULLET}{T.RESET}"
+        auto_str = f"{T.YELLOW}已开启{T.RESET} {T.DIM}(任务指向其他目录副本，可在面板选 5 切换到本副本){T.RESET}"
+    elif auto_state == "legacy":
+        auto_dot = f"{T.YELLOW}{T.BULLET}{T.RESET}"
+        auto_str = f"{T.YELLOW}已开启{T.RESET} {T.DIM}(旧式启动项，未指向本副本任务，可在面板选 5 重新开启){T.RESET}"
+    else:
+        auto_str = f"{T.DIM}已关闭{T.RESET}"
 
     pwd_desc, pwd_level = get_password_security_desc(encrypted_pwd)
     if pwd_level == "green":
@@ -1851,11 +2332,22 @@ def test_login_interactive():
 
 def toggle_autostart_interactive():
     T = ClaudeTheme
-    curr = AutoStartManager.is_enabled()
-    target = not curr
-    action_text = "开启" if target else "关闭"
-    print_subpage_header("AUTOSTART CONFIG | WINDOWS STARTUP SERVICE", f"{action_text}开机自启动", "配置 Windows 任务计划登录自启动项 (免安全警告弹窗)")
-    render_spinner(f"正在{action_text} Windows 启动项配置...", duration=0.4)
+    state = AutoStartManager.get_autostart_status()
+    if state == "own":
+        target = False
+        title = "关闭开机自启动"
+        subtitle = "移除 Windows 任务计划登录自启项"
+    elif state == "foreign":
+        # 任务存在但属于另一个目录副本: 此时面板应提供“切换到本副本”而不是只能关闭
+        target = True
+        title = "将开机自启切换至本副本"
+        subtitle = "现有任务指向其他目录副本，确认后将重写为指向当前目录的静默启动器 (可能弹出 UAC)"
+    else:
+        target = True
+        title = "开启开机自启动"
+        subtitle = "配置 Windows 任务计划登录自启动项 (免安全警告弹窗)"
+    print_subpage_header("AUTOSTART CONFIG | WINDOWS STARTUP SERVICE", title, subtitle)
+    render_spinner(f"正在{title}...", duration=0.4)
     ok, msg = AutoStartManager.set_autostart(target)
     if ok:
         print(f"  {T.GREEN}{T.CHECK} {msg}{T.RESET}")
@@ -1952,12 +2444,18 @@ def prompt_config():
 
     # 1. 上网账号
     username = prompt_claude_input("上网账号/学号", default_val=cur_user)
+    if username is None:
+        print(f"  {T.YELLOW}{T.CROSS} 已取消配置，未保存。{T.RESET}")
+        return
     if not username:
         print(f"  {T.YELLOW}{T.CROSS} 账号不能为空，配置未保存。{T.RESET}")
         return
 
     # 2. 上网密码 (直接回车保留已保存密码)
     password = prompt_claude_password("上网密码", has_existing=bool(cur_enc_pwd))
+    if password is None:
+        print(f"  {T.YELLOW}{T.CROSS} 已取消配置，未保存。{T.RESET}")
+        return
     if password:
         encrypted_pwd = encrypt_password(password)
         if encrypted_pwd.startswith("b64:"):
@@ -1974,7 +2472,14 @@ def prompt_config():
     print(f"    {T.ORANGE}2.{T.RESET} @lzu.edu.cn   {T.DIM}(兰州大学校园网主域认证){T.RESET}")
     cur_choice = "1" if cur_domain == "@study" else "2"
     choice = prompt_claude_input("请选择认证域名 [1: @eLearning, 2: @lzu.edu.cn]", default_val=cur_choice)
-    domain = "@lzu.edu.cn" if choice.strip() == "2" else "@study"
+    if choice is None:
+        print(f"  {T.YELLOW}{T.CROSS} 已取消配置，未保存。{T.RESET}")
+        return
+    choice = choice.strip()
+    if choice not in ("1", "2"):
+        print(f"  {T.YELLOW}{T.CROSS} 无效的域名选项 \"{choice}\"，配置未保存。{T.RESET}")
+        return
+    domain = "@lzu.edu.cn" if choice == "2" else "@study"
 
     # 4. 保存配置
     new_config = {
@@ -1989,7 +2494,8 @@ def prompt_config():
         print(f"\n  {T.RED}{T.CROSS} 配置保存失败，请检查目录写入权限。{T.RESET}")
         return
 
-    print(f"\n  {T.GREEN}{T.CHECK} 上网账号配置已安全保存！(Windows DPAPI 加密已保护){T.RESET}")
+    pwd_desc, _pwd_level = get_password_security_desc(encrypted_pwd)
+    print(f"\n  {T.GREEN}{T.CHECK} 上网账号配置已安全保存！({pwd_desc}){T.RESET}")
     logger.info(f"上网账号配置已更新 (用户: {username}, 域名: {domain})")
 
     # 5. 配置即守护: 保存后自动拉起/重启后台守护服务
@@ -2024,7 +2530,13 @@ def run_interactive_menu():
 
     try:
         while True:
-            autostart_desc = "关闭开机自启动" if AutoStartManager.is_enabled() else "开启开机自启动"
+            autostart_state = AutoStartManager.get_autostart_status()
+            if autostart_state == "own":
+                autostart_desc = "关闭开机自启动"
+            elif autostart_state == "foreign":
+                autostart_desc = "将开机自启切换至本副本"
+            else:
+                autostart_desc = "开启开机自启动"
             daemon_pid = get_daemon_pid()
             daemon_desc = f"停止后台守护服务 {T.DIM}(PID: {daemon_pid}){T.RESET}" if daemon_pid else "启动后台守护服务"
 
@@ -2067,7 +2579,7 @@ def run_interactive_menu():
                 elif k == 'q':
                     action_key = '0'
                     break
-                elif k in '01234567':
+                elif isinstance(k, str) and len(k) == 1 and k in "01234567":
                     # 单键瞬间触发秒选
                     for idx, item in enumerate(menu_items):
                         if item[0] == k:
@@ -2128,6 +2640,7 @@ def run_interactive_menu():
 
 # ==================== CLI 主入口 ====================
 def main():
+    register_current_mei_dir()
     cleanup_orphan_mei_dirs()
     parser = argparse.ArgumentParser(description="兰州大学校园网自动检测与静默登录助手 (All-in-One)")
     parser.add_argument("--daemon", action="store_true", help="以守护进程模式在后台静默运行 (无控制台窗口)")
@@ -2138,11 +2651,19 @@ def main():
     parser.add_argument("--status", action="store_true", help="查看当前网络连接与后台守护状态")
     parser.add_argument("--autostart", choices=["on", "off"], help="开启或关闭开机自启动")
     parser.add_argument("--config", action="store_true", help="进入上网账号密码配置流程")
+    parser.add_argument("--version", action="version", version=f"LZU-autolink {VERSION}", help="显示版本号并退出")
 
     args = parser.parse_args()
 
-    # 自愈开机静默启动包装器 (任务计划存在但 VBS 缺失/过期时自动重建)
-    AutoStartManager.ensure_autostart_healthy()
+    # 自愈开机静默启动链路: 仅在交互式面板启动时执行。
+    # --status / --start / --stop 等只读或服务型 CLI 调用不应修改任务计划/刷日志/拖慢响应，
+    # --autostart 与 --config 自己会显式配置任务，--daemon 由任务计划直接拉起无需自愈。
+    is_interactive = not any([
+        args.daemon, args.login, args.start, args.stop, args.restart,
+        args.status, args.autostart, args.config,
+    ])
+    if is_interactive:
+        AutoStartManager.ensure_autostart_healthy()
 
     if not args.daemon:
         # 非守护路径 (交互面板/CLI 命令) 需要控制台: GUI 子系统构建下附着父终端或分配新窗口；
